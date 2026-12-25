@@ -119,6 +119,8 @@ export interface DialogueTurn {
   action?: CharacterAction;
   sfx?: SfxType;
   pauseAfterSec?: number; // Dramatic / comedic pause before next turn
+  approachTargetId?: string; // 'auto' (default) | 'stay' | target characterId to walk closer to
+  handoffPropToId?: string; // Optional characterId (or 'stage') to hand off the scene prop to during this turn
   durationSec?: number;
   audioDataUrl?: string;
   audioDurationSec?: number;

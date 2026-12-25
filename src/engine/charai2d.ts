@@ -20,6 +20,7 @@ export interface CharAIDrawParams {
   audioEnergy: number; // 0..1
   seedOffset: number;
   heldProp?: SceneProp;
+  headTiltOffset?: number;
 }
 
 const INK = '#1d1b22';
@@ -107,7 +108,7 @@ function drawGroundShadow(
   ctx.restore();
 }
 
-function drawHeldProp2D(
+export function drawHeldProp2D(
   ctx: CanvasRenderingContext2D,
   prop: SceneProp,
   x: number,
@@ -558,7 +559,7 @@ function evaluatePose(p: CharAIDrawParams): PoseKinematics {
     offsetX,
     offsetY,
     torsoTilt,
-    headTilt,
+    headTilt: headTilt + (p.headTiltOffset ?? 0),
     squashX,
     squashY,
     frontLegSwing,

@@ -50,7 +50,7 @@ import type {
   StoryProject,
   StoryScene,
 } from './types/story';
-import { resolveSceneWeather } from './utils/cinema';
+import { resolveScenePropState, resolveSceneWeather } from './utils/cinema';
 import {
   CHAPTER_CARD_SEC,
   formatTimecode,
@@ -189,6 +189,8 @@ export default function App() {
 
   const lastScenePlayedRef = useRef<string | null>(null);
   const lastTurnPlayedRef = useRef<string | null>(null);
+  const lastHandoffWhooshRef = useRef<string | null>(null);
+  const lastHandoffCatchRef = useRef<string | null>(null);
   const exportAbortRef = useRef<(() => void) | null>(null);
 
   // Initialize audio mixer once
@@ -323,6 +325,8 @@ export default function App() {
         lastTurnPlayedRef.current = null;
         audioRef.current.stopVoice();
       }
+      lastHandoffWhooshRef.current = null;
+      lastHandoffCatchRef.current = null;
       if (cur.phase === 'outro' && lastScenePlayedRef.current !== '__outro__') {
         lastScenePlayedRef.current = '__outro__';
         audioRef.current.playSfx('fanfare');
@@ -369,8 +373,38 @@ export default function App() {
           audioRef.current.stopVoice();
         }
       }
+
+      // Sync mid-turn prop handoff SFX (whoosh on throw, sparkle on catch)
+      if (turn.handoffPropToId && sc.prop && sc.prop !== 'none') {
+        const turnWindows = getSceneTurnWindows(sc);
+        const turnDur =
+          turnWindows.find((w) => w.turn.id === turn.id)?.durationSec ??
+          turn.durationSec ??
+          2.6;
+        const propState = resolveScenePropState(
+          sc,
+          cur.activeTurnIndex,
+          cur.activeTurnLocalTime,
+          turnDur
+        );
+        if (propState.handoff) {
+          if (lastHandoffWhooshRef.current !== turn.id) {
+            lastHandoffWhooshRef.current = turn.id;
+            audioRef.current.playSfx('whoosh');
+          }
+        } else if (
+          cur.activeTurnLocalTime > turnDur * 0.5 &&
+          lastHandoffWhooshRef.current === turn.id &&
+          lastHandoffCatchRef.current !== turn.id
+        ) {
+          lastHandoffCatchRef.current = turn.id;
+          audioRef.current.playSfx('sparkle');
+        }
+      }
     } else if (lastTurnPlayedRef.current !== null) {
       lastTurnPlayedRef.current = null;
+      lastHandoffWhooshRef.current = null;
+      lastHandoffCatchRef.current = null;
       audioRef.current.stopVoice();
     }
   }, []);
@@ -381,6 +415,8 @@ export default function App() {
       audioRef.current?.stop();
       lastScenePlayedRef.current = null;
       lastTurnPlayedRef.current = null;
+      lastHandoffWhooshRef.current = null;
+      lastHandoffCatchRef.current = null;
       return;
     }
 
@@ -1233,6 +1269,7 @@ export default function App() {
           sceneLocalTime={cursor.sceneLocalTime}
           sceneProgress={cursor.sceneProgress}
           activeTurn={activeTurn}
+          activeTurnIndex={cursor.activeTurnIndex}
           activeTurnLocalTime={cursor.activeTurnLocalTime}
           activeTurnDuration={activeTurnWindow?.durationSec}
           phase={isPlaying || globalTime > 0.05 ? cursor.phase : 'scene'}

@@ -509,6 +509,18 @@ export const ScriptEditorDrawer: React.FC<ScriptEditorDrawerProps> = ({
                             </option>
                           ))}
                         </select>
+                        {scene.prop && scene.prop !== 'none' && turn.handoffPropToId ? (
+                          <span
+                            className="text-[11px] font-medium text-amber-300/90 truncate"
+                            title="Properti dioper pada dialog ini"
+                          >
+                            →{' '}
+                            {turn.handoffPropToId === 'stage'
+                              ? 'Panggung'
+                              : project.characters.find((c) => c.id === turn.handoffPropToId)
+                                  ?.name || 'Karakter'}
+                          </span>
+                        ) : null}
                       </div>
 
                       <div className="flex items-center gap-1 shrink-0">
@@ -635,6 +647,63 @@ export const ScriptEditorDrawer: React.FC<ScriptEditorDrawerProps> = ({
                           </option>
                         ))}
                       </select>
+                    </div>
+
+                    <div
+                      className={`grid gap-2 ${
+                        scene.prop && scene.prop !== 'none'
+                          ? 'grid-cols-1 sm:grid-cols-2'
+                          : 'grid-cols-1'
+                      }`}
+                    >
+                      <select
+                        value={turn.approachTargetId || 'auto'}
+                        onChange={(e) =>
+                          updateTurn(idx, {
+                            approachTargetId:
+                              e.target.value === 'auto' ? undefined : e.target.value,
+                          })
+                        }
+                        aria-label="Jalan mendekat"
+                        className="rounded-md bg-[#141c28] border border-white/8 px-2 py-1 text-[11px] text-slate-200"
+                      >
+                        <option value="auto">Jalan Mendekat: Otomatis</option>
+                        <option value="stay">Jalan Mendekat: Tetap di Tempat</option>
+                        {scene.cast
+                          .filter((a) => a.characterId !== turn.characterId)
+                          .map((a) => {
+                            const ch = project.characters.find((c) => c.id === a.characterId);
+                            return ch ? (
+                              <option key={ch.id} value={ch.id}>
+                                Dekati: {ch.name}
+                              </option>
+                            ) : null;
+                          })}
+                      </select>
+
+                      {scene.prop && scene.prop !== 'none' ? (
+                        <select
+                          value={turn.handoffPropToId || ''}
+                          onChange={(e) =>
+                            updateTurn(idx, {
+                              handoffPropToId: e.target.value || undefined,
+                            })
+                          }
+                          aria-label="Oper properti"
+                          className="rounded-md bg-[#141c28] border border-amber-500/25 px-2 py-1 text-[11px] text-amber-200"
+                        >
+                          <option value="">Oper Properti: Tidak Oper</option>
+                          <option value="stage">Oper Properti: Taruh di Panggung</option>
+                          {scene.cast.map((a) => {
+                            const ch = project.characters.find((c) => c.id === a.characterId);
+                            return ch ? (
+                              <option key={ch.id} value={ch.id}>
+                                Oper ke: {ch.name}
+                              </option>
+                            ) : null;
+                          })}
+                        </select>
+                      ) : null}
                     </div>
                   </div>
                 ))}

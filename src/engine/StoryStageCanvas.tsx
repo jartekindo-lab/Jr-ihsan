@@ -16,10 +16,14 @@ import type {
 import { CHARAI_BY_ARCHETYPE } from '../data/charaiCatalog';
 import {
   computeActorBlocking,
+  computeDynamicFacing,
+  easeInOutQuad,
+  resolveApproachTarget,
+  resolveScenePropState,
   resolveSceneWeather,
   selectReactionTargetActor,
 } from '../utils/cinema';
-import { drawCharAICharacter } from './charai2d';
+import { drawCharAICharacter, drawHeldProp2D } from './charai2d';
 import {
   drawChapterTitleCard,
   drawCinemaColorGrade,
@@ -42,6 +46,7 @@ export interface StoryStageProps {
   sceneLocalTime: number;
   sceneProgress: number;
   activeTurn: DialogueTurn | null;
+  activeTurnIndex?: number;
   activeTurnLocalTime: number;
   activeTurnDuration?: number;
   phase?: 'intro' | 'chapter' | 'scene' | 'outro';
@@ -405,13 +410,106 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
 
       const audioEnergy = cur.getAudioEnergy();
       const activeTurn = phase === 'scene' ? cur.activeTurn : null;
+      const activeTurnIndex = phase === 'scene' ? (cur.activeTurnIndex ?? -1) : -1;
+      const turnDur = cur.activeTurnDuration ?? activeTurn?.durationSec ?? 2.6;
+      const propState = resolveScenePropState(
+        cur.scene,
+        activeTurnIndex,
+        cur.activeTurnLocalTime,
+        turnDur
+      );
+      const preTurnHolderId = resolveScenePropState(
+        cur.scene,
+        activeTurnIndex,
+        0,
+        turnDur
+      ).holderId;
+      const hasValidProp = Boolean(cur.scene.prop && cur.scene.prop !== 'none');
+      const normalizedTurnHandoffTo =
+        hasValidProp && activeTurn?.handoffPropToId
+          ? activeTurn.handoffPropToId === 'stage'
+            ? 'stage'
+            : castList.some((a) => a.characterId === activeTurn.handoffPropToId)
+              ? activeTurn.handoffPropToId
+              : 'stage'
+          : null;
+      const hasRealHandoff = Boolean(
+        normalizedTurnHandoffTo && normalizedTurnHandoffTo !== preTurnHolderId
+      );
+      const effectiveHandoffTargetId =
+        propState.handoff?.toId ?? (hasRealHandoff ? normalizedTurnHandoffTo : null);
+      const effectiveHandoffFromId =
+        propState.handoff?.fromId ?? (hasRealHandoff ? preTurnHolderId : null);
+
       const speakerActorId = activeTurn?.characterId ?? null;
       const speakerActorRef = speakerActorId
         ? castList.find((a) => a.characterId === speakerActorId) ?? null
         : null;
+      const previousSpeakerId =
+        activeTurnIndex > 0 ? cur.scene.dialogues?.[activeTurnIndex - 1]?.characterId ?? null : null;
+      const approachInfo = resolveApproachTarget(
+        castList,
+        activeTurn,
+        previousSpeakerId,
+        effectiveHandoffTargetId
+      );
 
       // Depth-sort far-to-near (lower Z drawn first, closer Z drawn on top)
       const sorted = [...castList].sort((a, b) => a.z - b.z);
+      const livePlaying = cur.isPlaying || isExport;
+
+      // Pass 1: compute live blocking positions so facing & prop handoff arc use real-time coords
+      const actorLayouts = sorted.map((actor, i) => {
+        const character = cur.characters.find((c) => c.id === actor.characterId) ?? null;
+        const isActiveSpeaker = Boolean(activeTurn && speakerActorId === actor.characterId);
+        const isHandoffReceiver = Boolean(
+          activeTurn &&
+            effectiveHandoffTargetId &&
+            effectiveHandoffTargetId !== 'stage' &&
+            effectiveHandoffTargetId === actor.characterId
+        );
+        const isHandoffGiver = Boolean(
+          activeTurn &&
+            effectiveHandoffFromId &&
+            effectiveHandoffFromId !== 'stage' &&
+            effectiveHandoffFromId === actor.characterId
+        );
+        const blocking = computeActorBlocking({
+          actor,
+          actorIndex: i,
+          sceneLocalTime: cur.sceneLocalTime,
+          isPlaying: livePlaying,
+          isActiveSpeaker,
+          activeTurn,
+          activeTurnLocalTime: cur.activeTurnLocalTime,
+          speakerX: speakerActorRef?.x ?? null,
+          approachTargetX: approachInfo.targetActor?.x ?? null,
+          allowApproach: approachInfo.allowWalk,
+          isForcedHandoff: approachInfo.isForcedHandoff,
+          isHandoffReceiver,
+          handoffProgress: propState.handoff?.progress ?? null,
+          activeTurnDuration: turnDur,
+        });
+        return {
+          actor,
+          character,
+          index: i,
+          isActiveSpeaker,
+          isHandoffReceiver,
+          isHandoffGiver,
+          blocking,
+          worldX: actor.x + blocking.dx,
+          worldZ: actor.z + blocking.dz,
+        };
+      });
+
+      const liveWorldXById = new Map<string, number>();
+      for (const layout of actorLayouts) {
+        liveWorldXById.set(layout.actor.characterId, layout.worldX);
+      }
+
+      const handAnchors = new Map<string, { x: number; y: number; scale: number }>();
+
       let bubbleAnchor: {
         x: number;
         y: number;
@@ -422,25 +520,20 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
         emotion: DialogueEmotion;
       } | null = null;
 
-      for (let i = 0; i < sorted.length; i++) {
-        const actor = sorted[i];
-        const character = cur.characters.find((c) => c.id === actor.characterId);
-        if (!character) continue;
-
-        const isActiveSpeaker = Boolean(activeTurn && speakerActorId === actor.characterId);
-        const blocking = computeActorBlocking({
+      // Pass 2: project, orient expressively, draw dust puffs & CharAI 2D puppets
+      for (const layout of actorLayouts) {
+        const {
           actor,
-          actorIndex: i,
-          sceneLocalTime: cur.sceneLocalTime,
-          isPlaying: cur.isPlaying || isExport,
+          character,
+          index: i,
           isActiveSpeaker,
-          activeTurn,
-          activeTurnLocalTime: cur.activeTurnLocalTime,
-          speakerX: speakerActorRef?.x ?? null,
-        });
-
-        const worldX = actor.x + blocking.dx;
-        const worldZ = actor.z + blocking.dz;
+          isHandoffReceiver,
+          isHandoffGiver,
+          blocking,
+          worldX,
+          worldZ,
+        } = layout;
+        if (!character) continue;
 
         _projGround.set(worldX, blocking.hopY, worldZ);
         _projTop.set(worldX, 1.0 + blocking.hopY, worldZ);
@@ -457,34 +550,80 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
           actor.scale || CHARAI_BY_ARCHETYPE[character.archetype]?.defaultScale || 1.0;
         const charScale = basePxPerUnit * scaleFactor;
 
-        const effAction: CharacterAction = blocking.isEntering
-          ? 'walk'
-          : isActiveSpeaker
-            ? activeTurn?.action || 'talk'
-            : activeTurn
-              ? activeTurn.emotion === 'surprised'
-                ? 'jump'
-                : 'nod'
-              : actor.action;
+        const isHandoffParticipant = isHandoffReceiver || isHandoffGiver;
+        const liveSpeakerX = speakerActorId ? (liveWorldXById.get(speakerActorId) ?? null) : null;
+        let focusTargetX: number | null = null;
+        if (isActiveSpeaker) {
+          if (effectiveHandoffTargetId === 'stage' && isHandoffGiver) {
+            focusTargetX = 0;
+          } else if (approachInfo.targetActor) {
+            focusTargetX =
+              liveWorldXById.get(approachInfo.targetActor.characterId) ??
+              approachInfo.targetActor.x;
+          }
+        } else if (isHandoffReceiver) {
+          focusTargetX =
+            effectiveHandoffFromId === 'stage'
+              ? 0
+              : effectiveHandoffFromId
+                ? (liveWorldXById.get(effectiveHandoffFromId) ?? liveSpeakerX)
+                : liveSpeakerX;
+        } else if (isHandoffGiver) {
+          focusTargetX =
+            effectiveHandoffTargetId === 'stage'
+              ? 0
+              : effectiveHandoffTargetId
+                ? (liveWorldXById.get(effectiveHandoffTargetId) ?? liveSpeakerX)
+                : liveSpeakerX;
+        }
+
+        const dynFacing = computeDynamicFacing({
+          actor,
+          actorWorldX: worldX,
+          isActiveSpeaker,
+          speakerWorldX: liveSpeakerX,
+          focusTargetX,
+          emotion: activeTurn?.emotion ?? null,
+          isHandoffParticipant,
+          isPlaying: livePlaying,
+          turnLocalTime: cur.activeTurnLocalTime,
+        });
+
+        const effAction: CharacterAction =
+          blocking.isEntering || blocking.isApproaching
+            ? 'walk'
+            : isActiveSpeaker
+              ? activeTurn?.action || 'talk'
+              : activeTurn
+                ? isHandoffReceiver && propState.handoff && propState.handoff.progress > 0.65
+                  ? 'jump'
+                  : activeTurn.emotion === 'surprised'
+                    ? 'jump'
+                    : 'nod'
+                : actor.action;
         const effMood: CharacterMood =
           isActiveSpeaker && activeTurn
             ? emotionToMood(activeTurn.emotion)
-            : activeTurn && activeTurn.emotion === 'surprised'
-              ? 'surprised'
-              : actor.mood;
+            : isHandoffReceiver && propState.handoff
+              ? 'excited'
+              : activeTurn && activeTurn.emotion === 'surprised'
+                ? 'surprised'
+                : actor.mood;
 
-        // Subtle spotlight focus facing: listeners glance toward active speaker
-        let effFacing: 1 | -1 = actor.facing === -1 ? -1 : 1;
-        if (!isActiveSpeaker && speakerActorRef) {
-          if (Math.abs(speakerActorRef.x - actor.x) > 0.25) {
-            effFacing = speakerActorRef.x > actor.x ? 1 : -1;
-          }
-        }
+        // Record live hand anchor so mid-air prop launches/catches seamlessly at the hand
+        handAnchors.set(actor.characterId, {
+          x: screenX + dynFacing.facing * charScale * (character.category === 'animal' ? 0.36 : 0.24),
+          y: groundY - charScale * (character.category === 'animal' ? 0.54 : 0.96),
+          scale: charScale,
+        });
 
-        // Comic dust puffs beneath walking/entering/jumping characters
+        // Comic dust puffs beneath walking/entering/approaching/jumping characters
         if (
-          (cur.isPlaying || isExport) &&
-          (blocking.isEntering || effAction === 'walk' || effAction === 'jump')
+          livePlaying &&
+          (blocking.isEntering ||
+            blocking.isApproaching ||
+            effAction === 'walk' ||
+            effAction === 'jump')
         ) {
           drawFootDustPuffs(ctx, screenX, groundY, charScale, evalTime, i * 0.41);
         }
@@ -494,19 +633,16 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
           screenX,
           groundY,
           scale: charScale,
-          facing: effFacing,
+          facing: dynFacing.facing,
           time: evalTime,
           action: effAction,
           mood: effMood,
-          isSpeaking: isActiveSpeaker && (cur.isPlaying || isExport),
+          isSpeaking: isActiveSpeaker && livePlaying,
           audioEnergy: isActiveSpeaker ? audioEnergy : 0,
           seedOffset: (i + 1) * 1.37,
+          headTiltOffset: blocking.headTiltBoost + dynFacing.headTiltBoost,
           heldProp:
-            cur.scene.prop &&
-            cur.scene.prop !== 'none' &&
-            cur.scene.propHolderId === actor.characterId
-              ? cur.scene.prop
-              : 'none',
+            hasValidProp && propState.holderId === actor.characterId ? cur.scene.prop : 'none',
         });
 
         if (isActiveSpeaker && activeTurn) {
@@ -521,6 +657,104 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
             text: activeTurn.text,
             emotion: activeTurn.emotion,
           };
+        }
+      }
+
+      // Pass 3: Parabolic mid-air prop handoff arc + golden sparkle trail + catch pop ring
+      if (hasValidProp && propState.handoff) {
+        const resolveAnchor = (id: string | 'stage'): { x: number; y: number; scale: number } => {
+          if (id !== 'stage') {
+            const found = handAnchors.get(id);
+            if (found) return found;
+          }
+          _projGround.set(0, 0.55, 0.2);
+          _projGround.project(camera);
+          return {
+            x: (_projGround.x * 0.5 + 0.5) * width,
+            y: (-_projGround.y * 0.5 + 0.5) * height,
+            scale: Math.max(85, Math.min(185, height * 0.2)),
+          };
+        };
+
+        const fromA = resolveAnchor(propState.handoff.fromId);
+        const toA = resolveAnchor(propState.handoff.toId);
+        const p = propState.handoff.progress;
+        const dist = Math.hypot(toA.x - fromA.x, toA.y - fromA.y);
+        const arcPeak = Math.max(76, Math.min(155, dist * 0.38));
+
+        const evalArcPoint = (t: number) => {
+          const e = easeInOutQuad(t);
+          return {
+            x: fromA.x + (toA.x - fromA.x) * e,
+            y: fromA.y + (toA.y - fromA.y) * e - Math.sin(t * Math.PI) * arcPeak,
+          };
+        };
+
+        // Soft curved trajectory ribbon behind the flying prop so the motion reads clearly
+        ctx.save();
+        ctx.beginPath();
+        const ribbonSteps = 16;
+        for (let r = 0; r <= ribbonSteps; r++) {
+          const rt = (r / ribbonSteps) * p;
+          const rp = evalArcPoint(rt);
+          if (r === 0) ctx.moveTo(rp.x, rp.y);
+          else ctx.lineTo(rp.x, rp.y);
+        }
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.48)';
+        ctx.lineWidth = 3.5;
+        ctx.lineCap = 'round';
+        ctx.setLineDash([7, 7]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Glowing white-gold sparkle trail behind flying prop
+        for (let s = 1; s <= 5; s++) {
+          const tp = Math.max(0, p - s * 0.055);
+          if (tp <= 0.01) continue;
+          const pt = evalArcPoint(tp);
+          const alpha = (1 - s / 6) * 0.88;
+          const radius = Math.max(3, (6 - s) * 1.9);
+          ctx.fillStyle = `rgba(245, 158, 11, ${alpha.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = `rgba(255, 253, 240, ${(alpha * 0.9).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(pt.x, pt.y, radius * 0.48, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Flying prop with lively spin/bob using the exact illustrated 2D prop artwork
+        const currPt = evalArcPoint(p);
+        const baseScale = fromA.scale + (toA.scale - fromA.scale) * p;
+        const propScale = baseScale * (0.98 + Math.sin(p * Math.PI) * 0.16);
+        const lw = Math.max(2.0, Math.min(3.6, propScale * 0.032));
+        const spinDir = toA.x >= fromA.x ? 1 : -1;
+        ctx.save();
+        ctx.translate(currPt.x, currPt.y);
+        ctx.rotate(Math.sin(p * Math.PI) * spinDir * 0.38 + (p - 0.5) * spinDir * 0.58);
+        drawHeldProp2D(ctx, cur.scene.prop, 0, 0, propScale, lw, evalTime);
+        ctx.restore();
+
+        // Crisp expanding golden catch pop ring right as the prop lands
+        if (p > 0.82) {
+          const ringP = (p - 0.82) / 0.18;
+          const rad = 14 + ringP * 38;
+          ctx.save();
+          ctx.strokeStyle = `rgba(245, 158, 11, ${(1 - ringP) * 0.92})`;
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.arc(toA.x, toA.y, rad, 0, Math.PI * 2);
+          ctx.stroke();
+          for (let k = 0; k < 4; k++) {
+            const ang = (k * Math.PI) / 2 + Math.PI / 4;
+            ctx.beginPath();
+            ctx.moveTo(toA.x + Math.cos(ang) * (rad + 3), toA.y + Math.sin(ang) * (rad + 3));
+            ctx.lineTo(toA.x + Math.cos(ang) * (rad + 11), toA.y + Math.sin(ang) * (rad + 11));
+            ctx.stroke();
+          }
+          ctx.restore();
         }
       }
 
@@ -827,19 +1061,23 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
           return;
         }
 
-        const isPropHeld = Boolean(
-          cur.scene.prop &&
-            cur.scene.prop !== 'none' &&
-            cur.scene.propHolderId &&
-            cur.scene.propHolderId !== 'stage' &&
-            cur.scene.cast.some((a) => a.characterId === cur.scene.propHolderId)
+        const tickTurnIndex = cur.phase === 'scene' ? (cur.activeTurnIndex ?? -1) : -1;
+        const tickTurnDur = cur.activeTurnDuration ?? cur.activeTurn?.durationSec ?? 2.6;
+        const tickPropState = resolveScenePropState(
+          cur.scene,
+          tickTurnIndex,
+          cur.activeTurnLocalTime,
+          tickTurnDur
+        );
+        const hideStageProp = Boolean(
+          cur.scene.prop && cur.scene.prop !== 'none' && tickPropState.holderId !== 'stage'
         );
         world.applySceneAtmosphere(
           scene,
           cur.scene.environment,
           cur.scene.timeOfDay,
           cur.scene.prop,
-          isPropHeld
+          hideStageProp
         );
 
         const sceneKey = `${cur.scene.id}_${cur.aspectRatio}`;
@@ -871,9 +1109,17 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
               ? cur.scene.cast.find((a) => a.characterId === cur.activeTurn?.characterId) ?? null
               : null;
 
-          // Brief reaction cut to nearest listener on surprised/laugh lines
+          // Keep both giver and receiver framed in a medium two-shot during active prop handoffs
+          const hasTurnHandoff = Boolean(
+            !isIntertitle &&
+              cur.scene.prop &&
+              cur.scene.prop !== 'none' &&
+              (tickPropState.handoff || cur.activeTurn?.handoffPropToId)
+          );
+
+          // Brief reaction cut to nearest listener on surprised/laugh lines (unless handing off a prop)
           const reactionActor =
-            !isIntertitle && cur.isPlaying && cur.activeTurn
+            !isIntertitle && !hasTurnHandoff && cur.isPlaying && cur.activeTurn
               ? selectReactionTargetActor(
                   cur.scene.cast,
                   cur.activeTurn,
@@ -882,8 +1128,12 @@ export const StoryStageCanvas = forwardRef<StoryStageHandle, StoryStageProps>(
                 )
               : null;
 
-          const focusActor = reactionActor ?? speakerActor;
-          const cameraPreset: CameraPreset = isIntertitle ? 'establishing' : cur.scene.camera;
+          const focusActor = hasTurnHandoff ? null : (reactionActor ?? speakerActor);
+          const cameraPreset: CameraPreset = isIntertitle
+            ? 'establishing'
+            : hasTurnHandoff
+              ? 'medium_two_shot'
+              : cur.scene.camera;
 
           computeCinemaCameraPose(
             cameraPreset,
