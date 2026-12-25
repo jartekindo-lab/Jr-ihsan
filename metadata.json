@@ -1,0 +1,8 @@
+{
+  "name": "Remix StoryToVideo AI",
+  "description": "Generate animated children\u0027s story videos with automatic characters and voiceover narration instantly from a simple title.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
